@@ -178,38 +178,31 @@ class AdjudicateModel:
         family1, score1, model1 = self._lookup("a", featureid1)
         family2, score2, model2 = self._lookup("b", featureid2)
 
+        # Each overlapping (A, B) pair is judged on its own and the loser is
+        # eliminated.  A winning B feature gets its own entry in my_ids, so
+        # when one A feature overlaps several B features every B feature
+        # that beats A is kept, not only the highest-scoring one.
         if not family1 and not family2:
-            self.eliminated_ids[featureid2] = self._elim_entry(
-                featureid1, featureid2, score1, score2, "no gene families"
-            )
-            return
-
-        if family1 == family2:
-            self._adjudicate_same_family(
-                featureid1,
-                record1,
-                family1,
-                score1,
-                model1,
-                featureid2,
-                record2,
-                family2,
-                score2,
-                model2,
-            )
-        else:
-            self._adjudicate_diff_family(
-                featureid1,
-                record1,
-                family1,
-                score1,
-                model1,
-                featureid2,
-                record2,
-                family2,
-                score2,
-                model2,
-            )
+            self._eliminate(featureid2, featureid1, featureid2, score1, score2,
+                            "no gene families")
+        elif not family1:  # only B has an assignment
+            self._keep_b(featureid2, record2, family2, score2, model2)
+            self._eliminate(featureid1, featureid1, featureid2, score1, score2,
+                            "score1 NA")
+        elif not family2:  # only A has an assignment
+            self._eliminate(featureid2, featureid1, featureid2, score1, score2,
+                            "score2 NA")
+        elif family1 == family2:
+            if score1 >= score2:
+                reason = "score1 = score2" if score1 == score2 else "score1 > score2"
+                self._eliminate(featureid2, featureid1, featureid2, score1,
+                                score2, reason)
+            else:
+                self._keep_b(featureid2, record2, family2, score2, model2)
+                self._eliminate(featureid1, featureid1, featureid2, score1,
+                                score2, "score1 < score2")
+        else:  # both assigned, different families: keep both
+            self._keep_b(featureid2, record2, family2, score2, model2)
 
     def _lookup(self, key: str, featureid: str) -> tuple:
         """Return (gene_family, score, model) for a feature, or defaults."""
@@ -218,94 +211,35 @@ class AdjudicateModel:
             return entry["gene_family"], entry["score"], entry["model"]
         return None, 0.0, None
 
-    def _adjudicate_same_family(
+    def _keep_b(
         self,
-        featureid1: str,
-        record1: str,
-        family1: Optional[str],
-        score1: float,
-        model1: Optional[str],
         featureid2: str,
         record2: str,
         family2: Optional[str],
         score2: float,
         model2: Optional[str],
     ) -> None:
-        """Handle the case where both features share the same gene family."""
-        current = self.my_ids[featureid1]["score"]
+        """Add a B feature as its own candidate for the output.
 
-        if score1 >= score2 and current <= score1:
-            self._update_my_id(featureid1, family1, score1, model1, featureid1, record1)
-            reason = "score1 = score2" if score1 == score2 else "score1 > score2"
-            self.eliminated_ids[featureid2] = self._elim_entry(
-                featureid1, featureid2, score1, score2, reason
-            )
-        elif score2 > score1 and current < score2:
-            self._update_my_id(featureid1, family2, score2, model2, featureid2, record2)
-            self.eliminated_ids[featureid1] = self._elim_entry(
-                featureid1, featureid2, score1, score2, "score1 < score2"
-            )
+        It is still dropped at write time if any other overlap eliminated it.
+        """
+        if not family2 and self.no_orphans:
+            return
+        self._init_my_id(featureid2, record2, family2, score2, model2)
 
-    def _adjudicate_diff_family(
+    def _eliminate(
         self,
+        loser: str,
         featureid1: str,
-        record1: str,
-        family1: Optional[str],
-        score1: float,
-        model1: Optional[str],
         featureid2: str,
-        record2: str,
-        family2: Optional[str],
+        score1: float,
         score2: float,
-        model2: Optional[str],
+        reason: str,
     ) -> None:
-        """Handle the case where features belong to different gene families."""
-        current = self.my_ids[featureid1]["score"]
-
-        if not family1:  # only family2 has an assignment
-            if current < score2:
-                self._update_my_id(
-                    featureid1, family2, score2, model2, featureid2, record2
-                )
-                self.eliminated_ids[featureid1] = self._elim_entry(
-                    featureid1, featureid2, score1, score2, "score1 NA"
-                )
-        elif not family2:  # only family1 has an assignment
-            if current <= score1:
-                self._update_my_id(
-                    featureid1, family1, score1, model1, featureid1, record1
-                )
-                self.eliminated_ids[featureid2] = self._elim_entry(
-                    featureid1, featureid2, score1, score2, "score2 NA"
-                )
-        else:  # both features have assignments in different families
-            if featureid2 not in self.eliminated_ids:
-                if not family2 and self.no_orphans:
-                    return
-                self.my_ids[featureid2] = {
-                    "family": family2,
-                    "score": score2,
-                    "model": model2,
-                    "parent": featureid2,
-                    "record": record2,
-                }
-
-    def _update_my_id(
-        self,
-        featureid: str,
-        family: Optional[str],
-        score: float,
-        model: Optional[str],
-        parent: str,
-        record: str,
-    ) -> None:
-        """Overwrite all fields of an existing my_ids entry."""
-        entry = self.my_ids[featureid]
-        entry["score"] = score
-        entry["family"] = family
-        entry["model"] = model
-        entry["parent"] = parent
-        entry["record"] = record
+        """Mark loser as eliminated and log every pair that eliminated it."""
+        self.eliminated_ids.setdefault(loser, []).append(
+            self._elim_entry(featureid1, featureid2, score1, score2, reason)
+        )
 
     def _init_my_id(
         self,
@@ -359,8 +293,9 @@ class AdjudicateModel:
                 fh.write(f"{output_line}\n")
 
         with open(eliminated_out_path, "w") as fh:
-            for entry in self.eliminated_ids.values():
-                fh.write(f"{entry}\n")
+            for entries in self.eliminated_ids.values():
+                for entry in entries:
+                    fh.write(f"{entry}\n")
 
 
 if __name__ == "__main__":
